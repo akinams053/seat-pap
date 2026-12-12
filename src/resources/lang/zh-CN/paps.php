@@ -58,6 +58,10 @@ return [
     'pap_no_fc' => '本行动未设置舰队指挥。',
     'pap_not_fc' => '你不是舰队指挥，或设置了错误的角色。',
     'pap_no_token' => '舰队指挥角色未关联到 SeAT。',
+    'pap_fleet_denied' => '无法访问该舰队，请确认指挥角色是舰队老板并已授权读取舰队。',
+    'pap_no_fleet' => '未找到指挥角色所在的舰队，请确认后重试。',
+    'pap_fleet_error' => '无法读取舰队名单，请稍后重新预览。',
+    'pap_fleet_changed' => '舰队或行动已变更，请重新预览后再发放 PAP。',
     'pap_scope_error' => 'ESI 权限不足，请重新授权角色。',
 
     'motd_fleet' => '舰队：',

@@ -3,24 +3,22 @@
 namespace Seat\Kassie\Calendar\Http\Controllers;
 
 use Carbon\Carbon;
-use Illuminate\Contracts\Container\BindingResolutionException;
 use Illuminate\Contracts\View\Factory;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\ValidationException;
 use Illuminate\View\View;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Seat\Eseye\Exceptions\EsiScopeAccessDeniedException;
-use Seat\Eseye\Exceptions\InvalidContainerDataException;
-use Seat\Eseye\Exceptions\RequestFailedException;
-use Seat\Eveapi\Models\RefreshToken;
 use Seat\Kassie\Calendar\Http\Controllers\Concerns\ValidatesPapAccess;
 use Seat\Kassie\Calendar\Models\Attendee;
 use Seat\Kassie\Calendar\Models\Operation;
 use Seat\Kassie\Calendar\Models\Pap;
 use Seat\Kassie\Calendar\Models\PapAdjustment;
 use Seat\Kassie\Calendar\Models\Tag;
+use Seat\Kassie\Calendar\Services\PapFleet;
 use Seat\Services\Contracts\EsiClient;
 use Seat\Services\Exceptions\SettingException;
 use Seat\Web\Http\Controllers\Controller;
@@ -318,154 +316,127 @@ class OperationController extends Controller
             ->with('error', 'An error occurred while processing the request.');
     }
 
-    /**
-     * PAP 预览：获取舰队成员并对比已发放记录
-     */
-    public function papsPreview(int $operation_id): JsonResponse
+    /** Both steps resolve the FC and request the roster independently. */
+    private function readFleet(int $operationId, ?string $expectedFleetId = null): array|JsonResponse
     {
-        $check = $this->validatePapAccess($operation_id);
-        if ($check instanceof JsonResponse) return $check;
+        $check = $this->validatePapAccess($operationId);
+        if ($check instanceof JsonResponse) {
+            return $check;
+        }
 
         ['operation' => $operation, 'token' => $token] = $check;
-
         try {
-            $client = $this->eseye($token);
-            $fleet = $client->invoke('get', '/v1/characters/{character_id}/fleet/', [
-                'character_id' => $token->character_id,
+            $fleet = new PapFleet(app(EsiClient::class), $token);
+            $fleetId = $fleet->currentId();
+            if ($expectedFleetId !== null && $expectedFleetId !== (string) $fleetId) {
+                return response()->json(['status' => 'error', 'message' => trans('calendar::paps.pap_fleet_changed')], 409);
+            }
+            $members = $fleet->members($fleetId);
+
+            return compact('operation', 'fleet', 'fleetId', 'members');
+        } catch (\Throwable $e) {
+            $denied = $e instanceof EsiScopeAccessDeniedException || $e->getCode() === 403;
+            $key = match (true) {
+                $e instanceof EsiScopeAccessDeniedException => 'pap_scope_error',
+                $denied => 'pap_fleet_denied',
+                $e->getCode() === 404 => 'pap_no_fleet',
+                default => 'pap_fleet_error',
+            };
+            $message = trans('calendar::paps.' . $key);
+            Log::warning('PAP: fleet read failed', [
+                'operation' => $operationId, 'exception' => $e::class, 'code' => $e->getCode(),
             ]);
-            $fleetId = $fleet->getBody()->fleet_id;
+            if ($expectedFleetId !== null && isset($fleetId)) {
+                $this->updateFleetMotd($fleet, $fleetId, $operation, 0, $message);
+            }
 
-            $membersResponse = $client->invoke('get', '/v1/fleets/{fleet_id}/members/', [
-                'fleet_id' => $fleetId,
-            ]);
-            $members = collect($membersResponse->getBody());
-
-            // 已发放的角色 ID
-            $existingIds = Pap::where('operation_id', $operation_id)
-                ->pluck('character_id')
-                ->toArray();
-
-            $isFirstTime = empty($existingIds);
-            $newMembers = $members->filter(fn($m) => !in_array($m->character_id, $existingIds));
-
-            // 服务端解析角色名
-            $characterNames = \Seat\Eveapi\Models\Character\CharacterInfo::whereIn(
-                'character_id', $newMembers->pluck('character_id')
-            )->pluck('name', 'character_id');
-
-            return response()->json([
-                'status' => 'success',
-                'fleet_id' => $fleetId,
-                'is_first_time' => $isFirstTime,
-                'total_in_fleet' => $members->count(),
-                'already_issued' => count($existingIds),
-                'new_count' => $newMembers->count(),
-                'new_members' => $newMembers->map(fn($m) => [
-                    'character_id' => $m->character_id,
-                    'name' => $characterNames->get($m->character_id, 'Unknown #' . $m->character_id),
-                ])->values(),
-            ]);
-
-        } catch (RequestFailedException $e) {
-            return response()->json(['status' => 'error', 'message' => $e->getError()], 400);
-        } catch (EsiScopeAccessDeniedException $e) {
-            return response()->json(['status' => 'error', 'message' => trans('calendar::paps.pap_scope_error')], 403);
+            return response()->json(['status' => 'error', 'message' => $message], $denied ? 403 : 400);
         }
     }
 
-    /**
-     * PAP 确认发放
-     */
-    public function papsConfirm(Request $request, int $operation_id): RedirectResponse
+    public function papsPreview(int $operation_id): JsonResponse
     {
-        $check = $this->validatePapAccess($operation_id);
-        if ($check instanceof JsonResponse) {
-            return redirect()->back()->with('error', $check->getData()->message ?? 'Error');
+        $result = $this->readFleet($operation_id);
+        if ($result instanceof JsonResponse) {
+            return $result;
         }
 
-        ['operation' => $operation, 'token' => $token] = $check;
-        $client = $this->eseye($token);
-        $fleetId = null;
+        ['fleetId' => $fleetId, 'members' => $members] = $result;
+        $existingIds = Pap::where('operation_id', $operation_id)->pluck('character_id');
+        $newMembers = $members->except($existingIds->all());
 
-        try {
-            $fleet = $client->invoke('get', '/v1/characters/{character_id}/fleet/', [
-                'character_id' => $token->character_id,
-            ]);
-            $fleetId = $fleet->getBody()->fleet_id;
+        // 服务端解析角色名
+        $characterNames = \Seat\Eveapi\Models\Character\CharacterInfo::whereIn(
+            'character_id', $newMembers->pluck('character_id')
+        )->pluck('name', 'character_id');
 
-            $membersResponse = $client->invoke('get', '/v1/fleets/{fleet_id}/members/', [
-                'fleet_id' => $fleetId,
-            ]);
-            $members = $membersResponse->getBody();
-            $count = is_array($members) ? count($members) : count((array) $members);
+        return response()->json([
+            'status' => 'success',
+            'fleet_id' => (string) $fleetId,
+            'is_first_time' => $existingIds->isEmpty(),
+            'total_in_fleet' => $members->count(),
+            'already_issued' => $existingIds->count(),
+            'new_count' => $newMembers->count(),
+            'new_members' => $newMembers->map(fn($m) => [
+                'character_id' => $m->character_id,
+                'name' => $characterNames->get($m->character_id, 'Unknown #' . $m->character_id),
+            ])->values(),
+        ]);
+    }
 
-            $newCount = 0;
-            $now = carbon();
-            foreach ($members as $member) {
-                $created = Pap::firstOrCreate([
-                    'character_id' => $member->character_id,
-                    'operation_id' => $operation_id,
-                ], [
-                    'ship_type_id' => $member->ship_type_id,
-                    'solar_system_id' => $member->solar_system_id ?? null,
-                    'join_time' => carbon($member->join_time)->toDateTimeString(),
-                    'created_at' => $now,
-                ]);
-                if ($created->wasRecentlyCreated) $newCount++;
+    public function papsConfirm(Request $request, int $operation_id): RedirectResponse
+    {
+        $expectedId = $request->input('fleet_id');
+        if (!is_string($expectedId) || !ctype_digit($expectedId)) {
+            return redirect()->back()->with('error', trans('calendar::paps.pap_fleet_changed'));
+        }
+        $result = $this->readFleet($operation_id, $expectedId);
+        if ($result instanceof JsonResponse) {
+            return redirect()->back()->with('error', $result->getData()->message ?? 'Error');
+        }
+
+        ['operation' => $operation, 'fleet' => $fleet, 'fleetId' => $fleetId, 'members' => $members] = $result;
+        $count = $members->count();
+        // Serialize confirmations for this operation only. No ESI calls inside the transaction.
+        $newCount = DB::transaction(function () use ($operation, $members) {
+            $locked = Operation::with('tags')->lockForUpdate()->find($operation->id);
+            if (!$locked || $locked->fc_character_id != $operation->fc_character_id || !$locked->isUserGranted(auth()->user())) {
+                return null;
             }
+            $operation->setRelation('tags', $locked->tags);
 
-            Log::info("PAP: issued for operation {$operation_id}, fleet {$fleetId}, total {$count}, new {$newCount}");
-            $this->updateFleetMotd($client, $fleetId, $operation, $count, true);
+            return Pap::issueFleet($locked, $members);
+        });
+        if ($newCount === null) {
+            return redirect()->back()->with('error', trans('calendar::paps.pap_fleet_changed'));
+        }
 
-        } catch (RequestFailedException $e) {
-            Log::warning('PAP: ESI request failed - ' . $e->getCode() . ' - ' . $e->getError());
-            if ($fleetId) {
-                $this->updateFleetMotd($client, $fleetId, $operation, 0, false, $e->getError());
-            }
-            return redirect()->back()->with('error', $e->getError());
-
-        } catch (EsiScopeAccessDeniedException $e) {
-            Log::warning('PAP: ESI scope access denied for character ' . $token->character_id);
-            if ($fleetId) {
-                $this->updateFleetMotd($client, $fleetId, $operation, 0, false, 'ESI scope access denied');
-            }
-            return redirect()->back()->with('error', trans('calendar::paps.pap_scope_error'));
+        Log::info("PAP: issued for operation {$operation_id}, fleet {$fleetId}, total {$count}, new {$newCount}");
+        if ($newCount > 0) {
+            $this->updateFleetMotd($fleet, $fleetId, $operation, $count);
         }
 
         return redirect()->back()->with('success', trans('calendar::paps.pap_issued_success', ['count' => $newCount, 'total' => $count]));
     }
 
-    /**
-     * 校验 PAP 操作权限，返回 operation + token 或错误 JsonResponse
-     * 实现已抽到 ValidatesPapAccess trait
-     */
-
-    /**
-     * PAP 发放后更新舰队 MOTD
-     */
     private function updateFleetMotd(
-        EsiClient $client,
+        PapFleet $fleet,
         int $fleetId,
         Operation $operation,
         int $count,
-        bool $success,
-        string $errorMessage = ''
+        ?string $error = null
     ): void {
         try {
-            $motd = $success
+            if (!$fleet->canWriteMotd()) {
+                return;
+            }
+            $motd = $error === null
                 ? $this->buildSuccessMotd($operation, $count)
-                : $this->buildErrorMotd($operation, $errorMessage);
-
-            $client->setBody([
-                'motd' => $motd,
-            ])->invoke('put', '/v1/fleets/{fleet_id}/', [
-                'fleet_id' => $fleetId,
-            ]);
-
+                : $this->buildErrorMotd($operation, $error);
+            $fleet->setMotd($fleetId, $motd);
             Log::info('PAP: fleet MOTD updated for fleet ' . $fleetId);
         } catch (\Throwable $e) {
-            // MOTD 更新失败不应影响 PAP 发放结果
-            Log::warning('PAP: failed to update fleet MOTD - ' . $e->getMessage());
+            Log::warning('PAP: failed to update fleet MOTD', ['fleet' => $fleetId, 'exception' => $e::class, 'code' => $e->getCode()]);
         }
     }
 
@@ -478,7 +449,7 @@ class OperationController extends Controller
     {
         $time = carbon()->format('Y-m-d H:i');
         $title = $operation->title;
-        $papValue = $operation->tags->max('quantifier') ?: 1;
+        $papValue = $operation->tags->max('quantifier') ?? 0;
         $analytics = $operation->tags->pluck('analytics')->filter()->unique()
             ->map(fn($a) => trans('calendar::seat.' . $a) !== 'calendar::seat.' . $a ? trans('calendar::seat.' . $a) : $a)
             ->implode(', ') ?: 'N/A';
@@ -530,18 +501,4 @@ class OperationController extends Controller
 
         return $motd;
     }
-
-    /**
-     * @param RefreshToken $token
-     * @return EsiClient
-     * @throws InvalidContainerDataException|BindingResolutionException
-     */
-    private function eseye(RefreshToken $token): EsiClient
-    {
-        $client = app()->make(EsiClient::class);
-        $client->setAuthentication($token);
-
-        return $client;
-    }
-
 }

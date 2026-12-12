@@ -11,6 +11,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\Relations\HasOneThrough;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Seat\Eveapi\Models\Character\CharacterInfo;
 use Seat\Eveapi\Models\RefreshToken;
@@ -61,14 +62,15 @@ class Pap extends Model
      */
     public function save(array $options = []): bool
     {
-
         $operation = Operation::find($this->getAttributeValue('operation_id'));
+        $this->applyAttendance($operation?->tags->max('quantifier'));
 
-        if (is_null($this->getAttributeValue('value')))
-            $this->setAttribute('value', 0);
+        return parent::save($options);
+    }
 
-        if (!is_null($operation) && $operation->tags->count() > 0)
-            $this->setAttribute('value', $operation->tags->max('quantifier'));
+    private function applyAttendance(int|float|string|null $tagValue): void
+    {
+        $this->setAttribute('value', $tagValue ?? $this->getAttributeValue('value') ?? 0);
 
         if (array_key_exists('join_time', $this->attributes)) {
             $dt = carbon($this->getAttributeValue('join_time'));
@@ -76,8 +78,33 @@ class Pap extends Model
             $this->setAttribute('month', $dt->month);
             $this->setAttribute('year', $dt->year);
         }
+    }
 
-        return parent::save($options);
+    /** Called with the operation row locked, after ESI has returned the entire roster. */
+    public static function issueFleet(Operation $operation, Collection $members): int
+    {
+        $issued = static::where('operation_id', $operation->id)->pluck('character_id');
+        $tagValue = $operation->tags->max('quantifier');
+        $now = carbon();
+        $rows = [];
+        foreach ($members->except($issued->all()) as $member) {
+            $pap = new static([
+                'operation_id' => $operation->id,
+                'character_id' => $member->character_id,
+                'ship_type_id' => $member->ship_type_id,
+                'solar_system_id' => $member->solar_system_id ?? null,
+                'join_time' => $member->join_time,
+                'created_at' => $now,
+            ]);
+            $pap->applyAttendance($tagValue);
+            $rows[] = $pap->getAttributes();
+        }
+
+        if ($rows) {
+            static::query()->insert($rows);
+        }
+
+        return count($rows);
     }
 
     /**

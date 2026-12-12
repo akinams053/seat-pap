@@ -57,6 +57,7 @@
                 <button type="button" class="btn btn-default" data-dismiss="modal">{{ trans('calendar::seat.cancel') }}</button>
                 <form id="pap-confirm-form" method="POST" action="" class="d-inline">
                     {{ csrf_field() }}
+                    <input type="hidden" name="fleet_id" id="pap-fleet-id" value="">
                     <button type="submit" id="pap-confirm-btn" class="btn btn-success d-none">
                         <i class="fas fa-check"></i> {{ trans('calendar::paps.pap_confirm_btn') }}
                     </button>

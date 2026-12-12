@@ -58,6 +58,10 @@ return [
     'pap_no_fc' => 'No fleet commander has been set for this operation.',
     'pap_not_fc' => 'You are not the fleet commander or wrong character has been set.',
     'pap_no_token' => 'Fleet commander is not linked to SeAT.',
+    'pap_fleet_denied' => 'Fleet access denied. Check that the FC is fleet boss and has granted fleet read access.',
+    'pap_no_fleet' => 'No fleet found for the FC. Check fleet membership and try again.',
+    'pap_fleet_error' => 'Could not read the fleet roster. Please preview again later.',
+    'pap_fleet_changed' => 'The fleet or operation has changed. Preview again before issuing PAP.',
     'pap_scope_error' => 'ESI token has insufficient privileges. Please re-authorize your character.',
 
     'motd_fleet' => 'Fleet:',

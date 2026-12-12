@@ -190,7 +190,7 @@ sudo -u www-data php artisan cache:clear
 
 ### PAP 使用前提
 
-FC 角色必须在 SeAT 中注册并授权以下 ESI scope：
+FC 角色必须在 SeAT 中注册。采集和更新舰队公告分别使用以下 ESI scope：
 
 ```
 esi-fleets.read_fleet.v1
@@ -200,7 +200,9 @@ esi-fleets.write_fleet.v1
 - `read_fleet`：读取舰队成员列表，用于 PAP 采集
 - `write_fleet`：PAP 发放后自动更新舰队 MOTD 通知成员
 
-PAP 采集时，FC 必须是 fleet boss。
+PAP 采集时，FC 必须是 fleet boss。只有读取权限时可以发放 PAP，但会跳过 MOTD。
+
+预览和确认分别通过 SeAT 的 Eseye 客户端请求舰队及成员（无版本路径，兼容日期 `2026-05-19`，仍受 ESI 和客户端缓存影响）。确认表单需提交预览返回的 `fleet_id`；若舰队变化，需重新预览。同一舰队按确认时返回的名单补发，以活动和角色为唯一键，已有记录和奖惩不重算。
 
 ### 舰队 MOTD 通知
 
@@ -212,7 +214,7 @@ PAP 发放成功后，系统会自动更新舰队 MOTD，以彩色格式展示�
 - 发放时间（EVE 时间）
 - 可选的底部签名
 
-如果 PAP 发放过程中出现错误，MOTD 会显示红色错误提示。
+确认时，已确定舰队但读取成员失败，系统会尝试发送红色错误提示。预览、切换舰队或没有新增考勤时不更新 MOTD。
 
 MOTD 更新失败不会影响 PAP 的正常发放。
 

@@ -237,9 +237,12 @@
             });
 
         // PAP 发放预览 + 确认
+        var papPreviewSequence = 0;
         $(document).on('click', '.btn-pap-issue', function () {
             var opId = $(this).data('op-id');
             var opTitle = $(this).data('op-title');
+            var sequence = ++papPreviewSequence;
+            $('#pap-fleet-id').val('');
             var previewUrl = '/calendar/operation/' + opId + '/paps/preview';
             var confirmUrl = '/calendar/operation/' + opId + '/paps/confirm';
 
@@ -258,6 +261,8 @@
                 method: 'GET',
                 dataType: 'json',
                 success: function (data) {
+                    if (sequence !== papPreviewSequence) return;
+                    $('#pap-fleet-id').val(data.fleet_id);
                     $('#pap-loading').hide();
                     $('#pap-content').removeClass('d-none');
 
@@ -283,6 +288,7 @@
                     }
                 },
                 error: function (xhr) {
+                    if (sequence !== papPreviewSequence) return;
                     $('#pap-loading').hide();
                     var msg = (xhr.responseJSON && xhr.responseJSON.message) || 'Unknown error';
                     $('#pap-error-msg').text(msg);
